@@ -934,6 +934,15 @@ def get_sources(
     sources: set[Path] = set()
     absolute_aliases: set[Path] = set()
     parent_aliases: dict[Path, set[Path]] = {}
+    # Find the possible absolute aliases before collecting any source, so we can
+    # record their actual spelling regardless of argument order.
+    parent_candidates: set[Path] = set()
+    for s in src:
+        if ".." in s:
+            path = Path(s)
+            if not path.is_absolute() and ".." in path.parts:
+                parent_candidates.add(Path(os.path.abspath(path)))
+    collected_candidates: dict[Path, Path] = {}
 
     assert (
         root is None or root.is_absolute()
@@ -993,6 +1002,8 @@ def get_sources(
             if verbose:
                 out(f'Found input source: "{path}"', fg="blue")
             sources.add(path)
+            if path in parent_candidates:
+                collected_candidates.setdefault(path, path)
             if not is_stdin and not path.is_absolute():
                 absolute_aliases.add(path.absolute())
                 if ".." in path.parts:
@@ -1018,20 +1029,25 @@ def get_sources(
                     src_root: get_gitignore(root),
                     path: get_gitignore(path),
                 }
-            sources.update(
-                gen_python_files(
-                    path.iterdir(),
-                    src_root,
-                    include,
-                    exclude,
-                    extend_exclude,
-                    force_exclude,
-                    report,
-                    gitignore,
-                    verbose=verbose,
-                    quiet=quiet,
-                )
+            new_sources = gen_python_files(
+                path.iterdir(),
+                src_root,
+                include,
+                exclude,
+                extend_exclude,
+                force_exclude,
+                report,
+                gitignore,
+                verbose=verbose,
+                quiet=quiet,
             )
+            if parent_candidates:
+                for source in new_sources:
+                    sources.add(source)
+                    if source in parent_candidates:
+                        collected_candidates.setdefault(source, source)
+            else:
+                sources.update(new_sources)
         elif s == "-":
             if verbose:
                 out("Found input source stdin", fg="blue")
@@ -1040,18 +1056,20 @@ def get_sources(
             err(f"invalid path: {s}")
 
     # A directory listed after a relative file can add its absolute path.
-    if parent_aliases and not sources.isdisjoint(parent_aliases):
+    for normalized, aliases in parent_aliases.items():
+        collected = collected_candidates.get(normalized)
+        if collected is None:
+            continue
         # Collapsing ".." across a symlink can point to a different file.
         # Check the spelling actually collected, including its case on Windows.
-        for source in sources:
-            for alias in parent_aliases.get(source, ()):
-                try:
-                    same_file = source.samefile(alias)
-                except OSError:
-                    continue
-                if same_file:
-                    absolute_aliases.add(source)
-                    break
+        for alias in aliases:
+            try:
+                same_file = collected.samefile(alias)
+            except OSError:
+                continue
+            if same_file:
+                absolute_aliases.add(collected)
+                break
     sources.difference_update(absolute_aliases)
     return sources
 
